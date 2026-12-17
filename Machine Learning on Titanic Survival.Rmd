@@ -1,0 +1,422 @@
+---
+title: "Machine Learning on Titanic Survival"
+author: "Lam Ching Tin"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(lubridate)
+library(broom) 
+library(caret) 
+library(glmnet) 
+library(pROC) 
+library(rpart) 
+library(rattle) 
+library(randomForest)
+library(kableExtra)
+library(titanic)
+library(cluster)
+library(stargazer)
+```
+
+# 2. Data preparation (10 points)
+## (a) Load the package and look at titanic_train and titanic_test.
+```{r}
+titanic_train <- titanic_train
+titanic_test <- titanic_test
+glimpse(titanic_train)
+glimpse(titanic_test)
+```
+The variable "Survived" is missing from titanic_test. Therefore we cannot use titanic test to evaluate our models since there is nothing to compare model's predictions against in this dataset.
+
+Instead, we should split titanic_train into a training set and a validation set, fit the model on the training portion, and evaluate it. We may then, if satisified with the model, apply it to titanic_test only to generate predictions but not to evaluate them.
+
+## (b) 
+### Convert to lower case
+```{r}
+titanic_train <-
+  titanic_train %>%
+  rename_with(tolower)
+```
+
+### Create variables
+```{r}
+titanic_train <-
+  titanic_train %>%
+  mutate(
+    title = str_extract(name, "(?<=, )[^.]+") %>%
+      str_trim() %>%
+      if_else(. %in% c("Mr", "Mrs", "Miss", "Master"), ., "Other"),
+    female = if_else(sex == "female", 1, 0),
+    family = sibsp + parch,
+    logfare = log(1 + fare)
+  )
+```
+
+The steps for variables other than title should be quite straightforward, which is the create such a variable according to the formula.
+
+For title, I use str_extract. I first find a common that is followed by a space but not include it in the extraction. Then to match one or more characters that is not a period. Then by str_trim I remove any leading or trailing spaces in the text extracted. Then by if_else I classify the title other than those specified into the category of Other.
+
+### Fill missing age
+```{r}
+titanic_train <-
+  titanic_train %>%
+  group_by(title) %>%
+  mutate(
+    age = if_else(is.na(age), median(age, na.rm = TRUE), age)
+    ) %>%
+  ungroup()
+```
+
+To fill missing age using the median age of people with that title, I first group it by title. And find those that has "NA" for age and fill them with the median age.
+
+### Set empty string to “S”
+```{r}
+titanic_train <-
+  titanic_train %>%
+  mutate(
+    embarked = if_else(embarked == "", "S", embarked)
+    )
+```
+
+Again, with the use of if_else I set those that are empty in the embarked column to S.
+
+## (c) Splitting data into training set and test set
+```{r}
+set.seed(3112)
+train_index <- createDataPartition(titanic_train$survived, p = 0.8, list = FALSE)
+data.train <- titanic_train[train_index, ]
+data.test  <- titanic_train[-train_index, ]
+```
+
+This is to split 80% of the data into the training set and 20% of the data into the testing set.
+
+```{r}
+mean(data.train$survived)
+mean(data.test$survived)
+```
+
+The share of survival in each set is calculated using mean since the variable is binary.
+
+In the training set, around 39% of the passengers survived. In the testing set, around 36% of the passengers survived. 
+
+```{r}
+mean(titanic_train$survived==0)
+```
+
+For a model that predict everyone actually dies, it is correct when the passenger actually dies. Therefore, for such a model, its accuracy would be equal to proportion of passengers that actually dies, which is around 62%.
+
+# 3. Linear probability model (15 points)
+## (a) On the training set, estimate an OLS regression of survived on pclass, female, age, family and logfare. Interpret the coefficients on female and pclass.
+```{r, results = "asis"}
+ols <- lm(survived ~ pclass + female + age + family + logfare, data = data.train)
+stargazer(
+  ols,
+  type = "latex",
+  title = "OLS regression of survived on pclass, female, age, family and logfare"
+)
+```
+
+For female, with a coefficient of 0.500351 means that being a female associates with about 50% increase in the possibility of surviving from titanic, holding other variables constant.
+
+For pclass, with a coefficient of -0.137286 means that moving up one class, e.g. from first class to second class, would decrease the possibility of surviving by around 13.7%.
+
+## (b) Compute the fitted values on the training set. How many are below 0 or above 1? Why is this a problem for a model of a probability?
+```{r}
+fitted_values <- fitted(ols)
+sum(fitted_values < 0 | fitted_values > 1)
+```
+
+There 56 of the fitted values on the training set that is below 0 or above 1. This is a problem for a model of a probability because survived is supposed to be a binary variable which must be within 0 or 1. Also, by definition the simple probability of a particular event must be between 0 and 1. Now that there are values below or above 1 shows that there are invalid probabilities and the interpretation of coefficients might not be as useful.
+
+# 4. Logistic regression (20 points)
+## (a) Estimate a logit of survived on the same variables using the training set. Report the coefficients and the odds ratios (exp(coef)). Interpret the odds ratio for female.
+```{r}
+reglogit <- glm(survived ~ pclass + female + age + family + logfare, 
+             data = data.train, 
+             family = "binomial")
+
+tidy(reglogit)
+
+tidy(reglogit, exponentiate = TRUE)
+```
+
+For female, with an odd ratio of 15.3900026, it means that the odds of a female suriving is about 15.4 times the odds of a male suriving in titanic.
+
+## (b) Predict survival probabilities for the test set. Classify a passenger as a survivor if p >= 0.5. Report the confusion matrix, accuracy, sensitivity and specificity, treating survival as the positive class.
+```{r}
+p_logit <-
+  predict(reglogit, 
+          newdata = data.test,
+          type = "response")
+
+cm <- confusionMatrix(
+  factor(as.integer(p_logit >= 0.50), levels = c(1, 0)),
+  factor(data.test$survived, levels = c(1, 0))
+)
+
+cm
+
+cm$overall[c("Accuracy")]
+
+cm$byClass[c("Sensitivity", "Specificity")]
+```
+
+First, I basically use the fitted logistic regression model to predict the probabilities in the test set, setting type to "response" so that the output would be the probabilities.
+
+Then, I create a confusion matrix, setting p_logit >= 0.50. The 1 and 0 are being converted into categorical variable and setting c(1,0) telling survived is the positive class. Then the result from the comparison between predictions against the actual can be generated with the help of confusion matrix.
+
+With accuracy of around 78.7%, it means that it 78.7% accurate which outperforms the baseline of 62%. With specificity higher than sensitivity, it means that it is better at identifying those who did not survives than survives. It also shows that it is likely to predict someone who surivies to be dead.
+
+## (c) Compute the test-set AUC. 
+```{r}
+roc_logit <- roc(data.test$survived, p_logit, quiet = TRUE)
+auc(roc_logit)
+```
+
+The steps is relatively simple, which is first generate the receiver operating characteristic, then compute the AUC.
+
+With an AUC of 0.8431, it means that 84.3% of the time it will assign higher survival probabilities to those survive than those dead. Passing the 0.7 threshold, it shows that the quality of this model is quite good. It is not a simple coin flip.
+
+# 5. Random forest (20 points)
+## (a) Fit a random forest on the training set with randomForest(), using the same predictors plus embarked and title. Make survived a factor so that the forest does classification. Use set.seed(3112) and ntree = 500.
+```{r}
+set.seed(3112)
+
+rf <- randomForest(
+  as.factor(survived) ~ pclass + female + age + family + logfare + embarked + title,
+  data = data.train,
+  ntree = 500
+)
+
+rf
+```
+
+What I am doing here is quite straightforward, which is to run a random forest regression of survived on the predictors. ntree is set to 500 to build 500 trees using the exact same random bootstrapping process.
+
+With a 17.81% of out-of-bag errors, this indicates that this model has an overall accuracy of 82.2%. This outperforms the logistic regression model. Also, it is better at identifying non-surviving passenger with a lower error.
+
+## (b) Plot the variable importance with varImpPlot(). Which variables matter most? Is this consistent with the logit?
+```{r}
+varImpPlot(rf)
+```
+
+The plot shows that female is the most important predictor as indicated with the highest MeanDecreaseGini. This is consistent with the result from logit which also identify female as the most dominant factor with a coefficient that is very high.
+
+## (c) 
+### Predict survival probabilities on the test set (type = "prob")
+```{r}
+p_rf <- predict(rf, 
+                newdata = data.test, 
+                type = "prob")[, "1"]
+```
+
+### The test accuracy at a 0.5 cutoff 
+```{r}
+cm <- confusionMatrix(
+  factor(as.integer(p_rf >= 0.50), levels = c(1, 0)),
+  factor(data.test$survived, levels = c(1, 0))
+)
+
+cm$overall[c("Accuracy")]
+```
+
+Here, what I did is basically create a confusion matrix at a 0.5 cutoff so that I can get the accuracy for the random forest model.
+
+At a 0.5 cutoff, the accuracy of the random forest model is around 85%. For logit regression model, the accuracy is around 78.7% as found above. The test accuracy is higher for the random forest model.
+
+### The test AUC
+```{r}
+p_test <- tibble(
+  outcome = data.test$survived,
+  logit = predict(reglogit, 
+                  newdata = data.test,
+                  type = "response"),
+  forest = predict(rf, 
+                   newdata = data.test, 
+                   type = "prob")[, "1"]
+  )
+
+p_test %>%
+  pivot_longer(-outcome, names_to = "model", values_to = "p") %>%
+  group_by(model) %>%
+  summarize(AUC = as.numeric(auc(roc(outcome, p, quiet = TRUE)))) %>%
+  arrange(desc(AUC))
+```
+
+What I did here is essentially create a tidy data frame containing the true survival outcomes, together with the predicted probabilities from both models. Then the data is reshaped by pivot_longer and AUC is calculated.
+
+For the random forest and logit, they actually have a quite similar AUC, meaning that the difference between the two is negligible and they are equally good at ranking the passenger by the probabilities of survival.
+
+### Plot the ROC curves of the logit and the random forest together.
+```{r}
+roc_list <- list(logit = roc(p_test$outcome, p_test$logit, quiet = TRUE),
+                 forest = roc(p_test$outcome, p_test$forest, quiet = TRUE))
+
+ggroc(roc_list, legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "black")
+```
+
+We can see that the plot for both models quite substantially overlap with one another, indicating that they are equally good in the prediction.
+
+### Which model to choose
+From the result of ROC plot and the test AUC, we can see that both models is quite similar in their ability in making prediction. However, with random forest model having a higher accuracy, the random forest model might be chosen.
+
+# 6. k-means clustering (20 points)
+## (a) Using all 891 passengers in titanic_train, build a matrix of pclass (as a number), female, age, family and logfare, and standardise it with scale(). Explain why we standardise. Do not include survived.
+```{r}
+matrix <- 
+  titanic_train %>%
+  select(pclass, female, age, family, logfare) %>%
+  as.matrix() %>%
+  scale()
+```
+
+Using scale to standardize and calculate the z-score for each data, it allows an accurate evaluation of the model's capability in making prediction, where the model is usuaully sensitive to the sclae fo the data.
+
+## (b) With set.seed(3112), run kmeans(X, centers = k, nstart = 25) for k = 2, . . . , 8 and plot the average silhouette width against k. Which k would you pick? (We use k = 4 below.)
+```{r}
+set.seed(3112)
+
+sil_results <- data.frame(k = 2:8, avg_sil = NA)
+
+for (k in 2:8) {
+  km <- kmeans(matrix, centers = k, nstart = 25)
+  sil <- silhouette(km$cluster, dist(matrix))
+  sil_results$avg_sil[sil_results$k == k] <- mean(sil[, 3])
+}
+
+ggplot(sil_results, aes(x = k, y = avg_sil)) +
+  geom_line(color = "black") +
+  geom_point(size = 3, color = "black") +
+  labs(title = "Average Silhouette Width by Number of Clusters",
+       x = "Number of Clusters (k)",
+       y = "Average Silhouette Width") +
+  theme_minimal()
+```
+
+What I have done here is that I first run kmeans with nstart=25, then calculate the average silhouette for the specific k, the store the result of the average silhouette width with the help of a loop to do that from k = 2 to 8. Then the result is plotted.
+
+From the plot, since the peak of average silhoutte width is at k = 5, k = 5 should be chosen.
+
+## (c) Run k-means with k = 4 (set.seed(3112), nstart = 25). Describe each cluster using the unscaled variables (size, average class, share female, average age, average family size, median fare), and give each a short name.
+```{r}
+set.seed(3112)
+km4 <- kmeans(matrix, centers = 4, nstart = 25)
+
+titanic_clean <- titanic_train %>%
+  select(pclass, female, age, family, logfare, fare, survived) %>%
+  mutate(cluster = as.factor(km4$cluster))
+
+cluster_profile <- titanic_clean %>%
+  group_by(cluster) %>%
+  summarize(
+    Size = n(),
+    Avg_Class = mean(pclass),
+    Share_Female = mean(female),
+    Avg_Age = mean(age),
+    Avg_Family = mean(family),
+    Median_Fare = median(fare)
+  ) %>%
+  arrange(cluster)
+
+print(cluster_profile)
+```
+
+Basically, what I have done is run kmeans with k = 4, then add the cluster assignments into the unscaled data, and then create a cluster profile table.
+
+For cluster 1, it has the lowest avg_class and a highest median of fare. They can named the Elite.
+
+For cluster 2, they have the lowest average age among the clusters and hence quite possibly there were children. They also have the highest average family size. Therefore, they can be named the Families.
+
+For cluster 3, they are the largest group. With the lowest share of female and highest average class number, it is likely that they are men who cannot afford a more premium class. They can be named the Working Class Male.
+
+For cluster 4, they have the largest share of female and paying lower median fare. With the second lowest average family size, they can be named the Working Class Female.
+
+## (d) Only now, look at the survival rate in each cluster. What do you find?
+```{r}
+cluster_profile_1 <- titanic_clean %>%
+  group_by(cluster) %>%
+  summarize(
+    Survival_Rate = mean(survived)
+  ) %>%
+  arrange(cluster)
+
+print(cluster_profile_1)
+```
+
+The steps is quite similar to the above, create a cluster profile addressing specifically the survival rate.
+
+It can be seen that the Elite and the Working Class Female has the highest surivial rate, followed by the Families, then the Working Class male.
+
+It may be perhaps due to the priority of getting onto the rescue boat after titanic hit the iceberg.
+
+# 7. Supervised vs. unsupervised (15 points)
+## (a)
+### Add each passenger’s cluster to the training and test sets. 
+```{r, warning = FALSE}
+titanic_clustered <- 
+  titanic_train %>%
+  left_join(
+    titanic_clean,
+    by = c("pclass", "female", "age", "family", "logfare")
+  )
+
+set.seed(3112)
+index <- createDataPartition(titanic_clustered$survived.y, p = 0.8, list = FALSE)
+clustered_train <- titanic_clustered[index, ]
+clustered_test  <- titanic_clustered[-index, ]
+```
+
+What I am doing here is merging the cluster with the original titanic_train dataset, and by data partition to separate 80% of them into the training set and 20% to the testing set.
+
+### Estimate a logit of survived on the cluster dummies only, using the training set, and compute its test AUC. 
+```{r}
+reglogit_cluster <- glm(survived.y ~ factor(cluster), 
+                     data = clustered_train, 
+                     family = "binomial")
+
+p_cluster <- predict(reglogit_cluster, 
+                     newdata = clustered_test, 
+                     type = "response")
+
+roc_cluster <- roc(clustered_test$survived.y, 
+                   p_cluster, 
+                   quiet = TRUE)
+
+auc(roc_cluster)
+```
+
+Essentially repeating what has been done in the previous logit, using the fitted logistic regression model to predict the probabilities in the test set, setting type to "response" so that the output would be the probabilities. Then generate the ROC for the calculation of AUC.
+
+With the AUC of 0.8395, it shows that it is a highly interpretive table with strong prediction power. Even though slightly lower that full logit's AUC of 0.8431, it still shows that the 4 clusters can sufficiently capture the predictive signal in the data.
+
+### Put it in one table with the test AUCs of the full logit and the random forest.
+```{r}
+roc_list <- list(logit = roc(p_test$outcome, p_test$logit, quiet = TRUE),
+                 forest = roc(p_test$outcome, p_test$forest, quiet = TRUE),
+                 logit_cluster = roc(clustered_test$survived.y, p_cluster, quiet = TRUE))
+
+ggroc(roc_list, legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "black")
+```
+
+Similar to the above, the plot for all the models quite substantially overlap with one another, indicating that they are equally good in the prediction.
+
+## (b) 
+### (i) why the cluster-only model does well but not as well as the supervised models
+The cluster model does well because it identifies the dominant patterns of survival rate in the data, divided by gender and passenger class. However, it is not as good as the supervised model in a way that the passengers are grouped by overall similarity, causing potential outliers.
+
+### (ii) what question each approach answers
+For unsupervised model, it basically answers the question of what is the hidden pattern or structure behind the outcome, especially when we have no knowledge about the outcome.
+
+Rather, the supervised model answer the question of given certain specific known features, what is the predicted probability of an outcome happening or occuring.
+
+### (iii) one accounting or finance setting where you would use each.
+For unsupervised model, it can be used by auditors to group the accounting entries or transactions into cluster by features such as size, date, type, to identify and flag any anomalies for further investigation.
+
+For supervised model, it can be used for a financing company to build a model to predict the probabilities of a borrower with certain credit score, wealth, income, defaulting with the use of historical data of borrowers.
